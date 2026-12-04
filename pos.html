@@ -5592,9 +5592,11 @@ function _doShowBedDetail(booking, bedId) {
     // Reset flag nợ trước khi mở bed mới — tránh bị block từ lần order trước
     _pendingDebtAdded = false;
     _pendingDebtPhone = null;
+    _pendingDebtSources = [];
 
    if (booking.phone) {
-        scanAndAddDebtWithRetry(booking.phone);
+        // Gom nợ của cả người đặt lẫn người đi cùng (tránh né phí bằng cách đổi người đứng tên)
+        scanAndAddDebtWithRetry(booking.phone, [booking.compPhone]);
     }
 
     var sdtInput = document.getElementById('kh-sdt');
@@ -5616,14 +5618,7 @@ function _doShowBedDetail(booking, bedId) {
     // Nếu có nợ → chờ nhân viên đóng modal nợ rồi mới hiện (tránh đè modal)
     if (booking.bookingBonus) {
         var phone = booking.phone;
-        var key = typeof normalizePhone === 'function' ? normalizePhone(phone||'') : (phone||'');
-        var cust = customerMap && customerMap[key];
-        var hasDebt = cust && (
-            (parseInt(cust.pendingFee) > 0) ||
-            (parseInt(cust.pendingCleanFee) > 0) ||
-            (parseInt(cust.pendingCancelFee) > 0) ||
-            (parseInt(cust.pendingBedPickFee) > 0)
-        );
+        var hasDebt = collectDebtFees(phone, [booking.compPhone]).length > 0;
         if (hasDebt) {
             _onModalClose = function() { showBonusPopup(booking); };
         } else {
@@ -5798,7 +5793,7 @@ function autoFillCustomer() {
 
         elName.classList.add('bg-green-50', 'text-green-700');
         setTimeout(() => elName.classList.remove('bg-green-50', 'text-green-700'), 1000);
-        scanAndAddDebt(phone, true);
+        scanAndAddDebt(phone, true, [customer.compPhone]);
 
     } else {
     }
@@ -7177,6 +7172,8 @@ function setCleaningFee(phone, amount, bookingId) {
         pendingCleanFee: amount
     }).then(() => {
         var _bk = (globalAllBookings || []).find(function(b){ return (b.id || b.key) === bookingId; });
+        // Gắn phí với CẢ người đặt lẫn người đi cùng: sau này ai đứng tên đặt cũng bị tính khoản nợ này
+        if (_bk) linkDebtGroup([phone, _bk.phone, _bk.compPhone]);
         var _doUpdate = _bk
             ? function(cb) { _updateBedBooking(_bk, { hasPenalty: true, penaltyAmount: amount }, cb); }
             : function(cb) { db.ref('bedBookings/' + bookingId).update({ hasPenalty: true, penaltyAmount: amount }, cb); };
@@ -7653,6 +7650,12 @@ function saveEditBooking() {
     var btn = document.querySelector('#modal-edit-booking button[onclick="saveEditBooking()"]');
     if (btn) { btn.disabled = true; btn.innerText = 'Đang lưu...'; }
 
+    // Đổi người đặt / người đi cùng: nếu bất kỳ ai trong số đó (cũ hoặc mới) đang nợ phí,
+    // liên kết họ với nhau để khoản nợ đi theo lịch này dù ai đứng tên.
+    var _involved = [booking.phone, booking.compPhone, newPhone, newCompPhone];
+    var _groupDebt = collectDebtFees(newPhone || booking.phone, _involved);
+    if (_groupDebt.length > 0) linkDebtGroup(_involved);
+
     _updateBedBooking(booking, updates, function(err) {
         if (btn) { btn.disabled = false; btn.innerHTML = '💾 Lưu thay đổi'; }
         if (err) { alert('Lỗi: ' + err.message); return; }
@@ -7666,7 +7669,14 @@ function saveEditBooking() {
 
         // Re-render panel PC
         if (typeof showBookingDetail === 'function') showBookingDetail(_editingBookingKey);
-        if (typeof showAppModal === 'function') showAppModal('Đã lưu', 'Cập nhật thông tin thành công!', '✅');
+        if (typeof showAppModal === 'function') {
+            if (_groupDebt.length > 0) {
+                var _sum = _groupDebt.reduce(function(t, f) { return t + f.amount; }, 0);
+                showAppModal('Đã lưu', 'Lịch này có nợ phí <b>' + _sum.toLocaleString() + 'đ</b> (người đặt / người đi cùng). Nợ sẽ tự cộng vào bill khi mở bed.', '⚠️');
+            } else {
+                showAppModal('Đã lưu', 'Cập nhật thông tin thành công!', '✅');
+            }
+        }
     });
 }
 
@@ -9323,7 +9333,7 @@ function _doHandleMobileBedOrder(booking) {
             sdtInput.value = booking.phone;
             if (typeof checkSdtLive === 'function') checkSdtLive();
 
-            scanAndAddDebtWithRetry(booking.phone);
+            scanAndAddDebtWithRetry(booking.phone, [booking.compPhone]);
         }
     }
 
@@ -9768,58 +9778,125 @@ function confirmMoveBed(newBedId) {
         }
     });
 }
+// ═══════════════════════════════════════════════════════════════════
+// NỢ PHÍ GẮN THEO CẢ NGƯỜI ĐẶT + NGƯỜI ĐI CÙNG
+// Phí (vệ sinh / hủy muộn / chọn ô bed / phí cũ) vẫn nằm trên hồ sơ của người bị tính,
+// nhưng khi quét nợ ta gom cả "nhóm": người đặt + người đi cùng của lịch + các SĐT đã
+// liên kết (debtLinks) + người đi cùng mặc định (compPhone) theo cả 2 chiều.
+// → Dù ai đứng tên đặt (kể cả tài khoản mới tạo), nợ của người kia vẫn được tính vào bill.
+// ═══════════════════════════════════════════════════════════════════
 var _pendingDebtPhone = null;
 var _pendingDebtAdded = false;
+var _pendingDebtSources = [];   // các hồ sơ có nợ đã đưa vào bill → xóa sau khi thanh toán
 
-function scanAndAddDebt(phone, onlyAlert) {
+function _debtPh(p) {
+    var s = normalizePhone(p || '');
+    return s.length >= 9 ? s : '';
+}
+
+// Trả về mảng SĐT (đã chuẩn hóa) cùng nhóm nợ với `phone` (+ extraPhones, vd: SĐT đi cùng của lịch)
+function getDebtGroupPhones(phone, extraPhones) {
+    var set = {};
+    function add(p) { p = _debtPh(p); if (p) set[p] = true; }
+    add(phone);
+    (extraPhones || []).forEach(add);
+    var seeds = Object.keys(set);
+
+    // Chiều thuận: người đi cùng mặc định + liên kết nợ đã lưu trên hồ sơ
+    seeds.forEach(function(p) {
+        var c = customerMap[p];
+        if (!c) return;
+        add(c.compPhone);
+        (c.debtLinks || []).forEach(add);
+    });
+
+    // Chiều ngược: hồ sơ khác đang trỏ về SĐT này (vd: A có nợ và đã từng đi cùng B,
+    // B tạo tài khoản mới đứng tên đặt → vẫn tìm ra A)
+    Object.keys(customerMap).forEach(function(k) {
+        var c = customerMap[k];
+        if (!c || set[k]) return;
+        var hit = seeds.indexOf(_debtPh(c.compPhone)) >= 0
+            || (c.debtLinks || []).some(function(l) { return seeds.indexOf(_debtPh(l)) >= 0; });
+        if (hit) add(k);
+    });
+    return Object.keys(set);
+}
+
+// Gom mọi khoản phí còn nợ của cả nhóm. Mỗi phần tử: {name, amount, field, phone}
+function collectDebtFees(phone, extraPhones) {
+    var owner = _debtPh(phone);
+    var fees = [];
+    getDebtGroupPhones(phone, extraPhones).forEach(function(p) {
+        var cust = customerMap[p];
+        if (!cust) return;
+        // Nợ của người KHÁC trong nhóm → ghi rõ tên để nhân viên biết vì sao bị tính
+        var tag = (p === owner) ? '' : ' (' + (cust.name || p) + ')';
+
+        var legacyFee = parseInt(cust.pendingFee) || 0;
+        var legacyReason = (cust.pendingFeeReason || '').trim();
+        // Legacy pendingFee: chỉ đọc nếu KHÔNG phải phí vệ sinh/hủy/chọn bed
+        // (tránh đọc trùng khi đã migrate sang field riêng)
+        var lr = legacyReason.toLowerCase();
+        var isLegacyCovered = lr.indexOf('vệ sinh') >= 0 || lr.indexOf('hủy') >= 0 || lr.indexOf('bed') >= 0;
+        if (legacyFee > 0 && !isLegacyCovered) {
+            fees.push({ name: 'Nợ cũ: ' + (legacyReason || 'Phí chưa thanh toán') + tag, amount: legacyFee, field: 'legacy', phone: p });
+        }
+        var cleanFee = parseInt(cust.pendingCleanFee) || 0;
+        if (cleanFee > 0) fees.push({ name: 'Nợ cũ: Phí vệ sinh' + tag, amount: cleanFee, field: 'pendingCleanFee', phone: p });
+
+        var cancelFee = parseInt(cust.pendingCancelFee) || 0;
+        if (cancelFee > 0) fees.push({ name: 'Nợ cũ: Phí hủy muộn' + tag, amount: cancelFee, field: 'pendingCancelFee', phone: p });
+
+        var bedPickFee = parseInt(cust.pendingBedPickFee) || 0;
+        if (bedPickFee > 0) fees.push({ name: 'Nợ cũ: Phí chọn ô Bed' + tag, amount: bedPickFee, field: 'pendingBedPickFee', phone: p });
+    });
+    return fees;
+}
+
+// Ghi liên kết nợ 2 chiều giữa các SĐT cùng 1 lịch (người đặt ↔ người đi cùng).
+// Chỉ ghi lên hồ sơ ĐÃ TỒN TẠI (không tạo hồ sơ rỗng, tránh chặn người đó đăng ký sau);
+// hồ sơ chưa tồn tại sẽ được tìm ra nhờ liên kết ngược khi họ tạo tài khoản.
+function linkDebtGroup(phones) {
+    var list = [];
+    (phones || []).forEach(function(p) { p = _debtPh(p); if (p && list.indexOf(p) < 0) list.push(p); });
+    if (list.length < 2) return;
+    var FV = firebase.firestore.FieldValue;
+    list.forEach(function(p) {
+        if (!customerMap[p]) return;
+        var others = list.filter(function(x) { return x !== p; });
+        fstore.collection('customers').doc(p)
+            .update({ debtLinks: FV.arrayUnion.apply(FV, others) })
+            .catch(function(e) { console.warn('linkDebtGroup:', e); });
+    });
+}
+
+function scanAndAddDebt(phone, onlyAlert, extraPhones) {
     if (onlyAlert === undefined) onlyAlert = false;
     if (!phone || phone.length < 3) return;
     var key = normalizePhone(phone);
-    var cust = customerMap[key];
-    if (!cust) return;
 
-    // Thu thập tất cả các khoản phí riêng lẻ
-    var fees = [];
-
-    var legacyFee = parseInt(cust.pendingFee) || 0;
-    var legacyReason = (cust.pendingFeeReason || '').trim();
-    // Legacy pendingFee: chỉ đọc nếu KHÔNG phải phí vệ sinh/hủy/chọn bed
-    // (tránh đọc trùng khi đã migrate sang field riêng)
-    var isLegacyCovered = legacyReason.toLowerCase().indexOf('vệ sinh') >= 0
-        || legacyReason.toLowerCase().indexOf('hủy') >= 0
-        || legacyReason.toLowerCase().indexOf('bed') >= 0;
-    if (legacyFee > 0 && !isLegacyCovered) {
-        fees.push({ name: 'Nợ cũ: ' + (legacyReason || 'Phí chưa thanh toán'), amount: legacyFee, field: 'legacy' });
-    }
-
-    var cleanFee = parseInt(cust.pendingCleanFee) || 0;
-    if (cleanFee > 0) {
-        fees.push({ name: 'Nợ cũ: Phí vệ sinh', amount: cleanFee, field: 'pendingCleanFee' });
-    }
-
-    var cancelFee = parseInt(cust.pendingCancelFee) || 0;
-    if (cancelFee > 0) {
-        fees.push({ name: 'Nợ cũ: Phí hủy muộn', amount: cancelFee, field: 'pendingCancelFee' });
-    }
-
-    var bedPickFee = parseInt(cust.pendingBedPickFee) || 0;
-    if (bedPickFee > 0) {
-        fees.push({ name: 'Nợ cũ: Phí chọn ô Bed', amount: bedPickFee, field: 'pendingBedPickFee' });
-    }
-
+    // Thu thập tất cả các khoản phí riêng lẻ của cả nhóm (người đặt + người đi cùng + liên kết)
+    var fees = collectDebtFees(phone, extraPhones);
     if (fees.length === 0) return;
 
+    var cust = customerMap[key];
+    var custName = (cust && cust.name) || phone;
     var totalFee = fees.reduce(function(s, f) { return s + f.amount; }, 0);
+    var hasOthers = fees.some(function(f) { return f.phone !== _debtPh(phone); });
+    var othersNote = hasOthers ? '<br><span style="font-size:12px;color:#6b7280;">Gồm cả nợ của người đi cùng / người liên kết.</span>' : '';
+
+    function feeLines() {
+        return fees.map(function(f) {
+            return '<b>' + f.name.replace('Nợ cũ: ', '') + '</b>: <span style="color:#ef4444;">' + f.amount.toLocaleString() + 'đ</span>';
+        }).join('<br>');
+    }
 
     if (!onlyAlert) {
         if (_pendingDebtAdded && _pendingDebtPhone === key) {
             // Đã add rồi → chỉ hiện cảnh báo lại
             if (typeof showAppModal === 'function') {
-                var lines = fees.map(function(f) {
-                    return '<b>' + f.name.replace('Nợ cũ: ', '') + '</b>: <span style="color:#ef4444;">' + f.amount.toLocaleString() + 'đ</span>';
-                }).join('<br>');
                 showAppModal("⚠️ CẢNH BÁO NỢ CŨ",
-                    "Khách <b>" + cust.name + "</b> đang nợ tổng <b class=\"text-red-500\">" + totalFee.toLocaleString() + "đ</b>:<br>" + lines + "<br>Đã tự động thêm vào bill.",
+                    "Khách <b>" + custName + "</b> đang nợ tổng <b class=\"text-red-500\">" + totalFee.toLocaleString() + "đ</b>:<br>" + feeLines() + othersNote + "<br>Đã tự động thêm vào bill.",
                     "💰");
             }
             return;
@@ -9835,64 +9912,62 @@ function scanAndAddDebt(phone, onlyAlert) {
         renderCart();
         _pendingDebtPhone = key;
         _pendingDebtAdded = true;
+        // Nhớ các hồ sơ đã được gom nợ → xóa nợ đúng các hồ sơ này sau khi thanh toán
+        _pendingDebtSources = fees.map(function(f) { return f.phone; })
+            .filter(function(p, i, a) { return a.indexOf(p) === i; });
     }
 
     if (typeof showAppModal === 'function') {
-        var lines = fees.map(function(f) {
-            return '<b>' + f.name.replace('Nợ cũ: ', '') + '</b>: <span style="color:#ef4444;">' + f.amount.toLocaleString() + 'đ</span>';
-        }).join('<br>');
         showAppModal("⚠️ CẢNH BÁO NỢ CŨ",
-            "Khách <b>" + cust.name + "</b> đang nợ tổng <b class=\"text-red-500\">" + totalFee.toLocaleString() + "đ</b>:<br>" + lines + "<br>" + (onlyAlert ? "Vui lòng thu tiền!" : "Đã tự động thêm vào bill."),
+            "Khách <b>" + custName + "</b> đang nợ tổng <b class=\"text-red-500\">" + totalFee.toLocaleString() + "đ</b>:<br>" + feeLines() + othersNote + "<br>" + (onlyAlert ? "Vui lòng thu tiền!" : "Đã tự động thêm vào bill."),
             "💰");
     } else {
-        alert("CẢNH BÁO: Khách " + cust.name + " đang nợ " + totalFee.toLocaleString() + "đ");
+        alert("CẢNH BÁO: Khách " + custName + " đang nợ " + totalFee.toLocaleString() + "đ");
     }
 }
 
 function clearDebtAfterPayment() {
     if (_pendingDebtPhone && _pendingDebtAdded) {
-        fstore.collection('customers').doc(_pendingDebtPhone).update({
-            pendingFee: 0,
-            pendingFeeReason: '',
-            pendingCleanFee: 0,
-            pendingCancelFee: 0,
-            pendingBedPickFee: 0
-        }).catch(e => console.warn('clearDebt:', e));
+        var targets = (_pendingDebtSources && _pendingDebtSources.length) ? _pendingDebtSources : [_pendingDebtPhone];
+        targets.forEach(function(p) {
+            fstore.collection('customers').doc(p).update({
+                pendingFee: 0,
+                pendingFeeReason: '',
+                pendingCleanFee: 0,
+                pendingCancelFee: 0,
+                pendingBedPickFee: 0
+            }).catch(e => console.warn('clearDebt:', e));
+        });
     }
     _pendingDebtPhone = null;
     _pendingDebtAdded = false;
+    _pendingDebtSources = [];
 }
 
 // Gọi khi mở bed — retry sau 1.5s phòng Firestore snapshot chưa về kịp
 // Nếu lần đầu đã add thành công (guard true) → skip, không add lại
 // Nếu lần đầu miss (chưa có dữ liệu) → reset guard → thử lại
-function scanAndAddDebtWithRetry(phone) {
+// extraPhones: SĐT người đi cùng của lịch (để gom nợ cả 2 người)
+function scanAndAddDebtWithRetry(phone, extraPhones) {
     if (!phone) return;
     var key = normalizePhone(phone);
     // Lần 1: thử ngay
-    scanAndAddDebt(phone);
+    scanAndAddDebt(phone, false, extraPhones);
     // Lần 2: thử lại sau 1.5s — phòng snapshot Firestore chưa kịp về lần 1
     setTimeout(function() {
-        var cust = customerMap[key];
-        // Kiểm tra có bất kỳ khoản phí nào chưa
-        var hasAnyFee = cust && (
-            (parseInt(cust.pendingFee) > 0) ||
-            (parseInt(cust.pendingCleanFee) > 0) ||
-            (parseInt(cust.pendingCancelFee) > 0) ||
-            (parseInt(cust.pendingBedPickFee) > 0)
-        );
-        if (!hasAnyFee) return; // không có nợ → bỏ qua
-        if (_pendingDebtAdded && _pendingDebtPhone === key) return; // đã add rồi → bỏ qua
+        if (collectDebtFees(phone, extraPhones).length === 0) return; // không có nợ → bỏ qua
+        if (_pendingDebtAdded && _pendingDebtPhone === key) return;   // đã add rồi → bỏ qua
         // Lần 1 bị miss (snapshot chưa về) → reset guard và thử lại
         _pendingDebtAdded = false;
         _pendingDebtPhone = null;
-        scanAndAddDebt(phone);
+        scanAndAddDebt(phone, false, extraPhones);
     }, 1500);
 }
 
 function resetDebtState() {
     _pendingDebtPhone = null;
     _pendingDebtAdded = false;
+    _pendingDebtSources = [];
 }
 function syncToCustomerDisplay(state, overrideData = {}) {
     const sdtInput = document.getElementById('kh-sdt');
